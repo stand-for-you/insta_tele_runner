@@ -29,11 +29,16 @@ on:
 jobs:
   run-download-job:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # Every step has its own limit so a stuck step fails fast and the
+    # "Retry or report" step at the end still gets to tell the user.
+    timeout-minutes: 75
+    permissions:
+      contents: write   # lets the final step re-dispatch a job once (auto-retry)
 
     steps:
       # Securely fetches the private core code in-memory using the SSH deploy key
       - name: Checkout Private Codebase
+        timeout-minutes: 5
         uses: actions/checkout@v4
         with:
           repository: "stand-for-you/insta_tele"
@@ -41,6 +46,7 @@ jobs:
           path: "app"
 
       - name: Set up Python
+        timeout-minutes: 5
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -48,27 +54,48 @@ jobs:
           cache-dependency-path: "app/requirements.txt"
 
       - name: Set up Node.js
+        timeout-minutes: 5
         uses: actions/setup-node@v4
         with:
           node-version: "20"
 
       - name: Set up Deno
+        timeout-minutes: 5
+        continue-on-error: true
         uses: denoland/setup-deno@v2
         with:
           deno-version: v2.x
 
+      # apt mirrors sometimes hang for an hour, so apt gets a short limit and
+      # a static ffmpeg build from GitHub releases is the fallback.
       - name: Install System Utilities
+        timeout-minutes: 8
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends ffmpeg
+          if command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null; then
+            echo "ffmpeg already installed"; exit 0
+          fi
+          APT="sudo timeout 150 apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20"
+          if $APT install -y --no-install-recommends ffmpeg \
+             || { $APT update && $APT install -y --no-install-recommends ffmpeg; }; then
+            echo "ffmpeg installed with apt"; exit 0
+          fi
+          echo "apt failed; using the static ffmpeg build"
+          curl -fsSL --retry 3 --max-time 180 -o /tmp/ffmpeg.tar.xz \
+            https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz
+          mkdir -p /tmp/ffmpeg && tar -xJf /tmp/ffmpeg.tar.xz -C /tmp/ffmpeg --strip-components=1
+          sudo install -m 755 /tmp/ffmpeg/bin/ffmpeg /tmp/ffmpeg/bin/ffprobe /usr/local/bin/
+          ffmpeg -version | head -1
 
       - name: Install Python Dependencies
+        timeout-minutes: 8
         run: |
           cd app
           pip install --upgrade pip
           pip install -r requirements.txt
 
       - name: Start bgutil PO-token provider
+        timeout-minutes: 4
+        continue-on-error: true
         run: |
           echo "=== Starting bgutil PO-token provider (Docker) ==="
           docker pull brainicism/bgutil-ytdlp-pot-provider:latest 2>&1 | tail -5
@@ -83,11 +110,14 @@ jobs:
           curl -sf http://localhost:4416/ping && echo "bgutil health OK" || echo "WARNING: bgutil did not become healthy in time — will proceed without it"
 
       - name: Install bgutil yt-dlp plugin
+        timeout-minutes: 3
+        continue-on-error: true
         run: |
           pip install yt-dlp-get-pot bgutil-ytdlp-pot-provider
 
       - name: Setup Cloudflare WARP egress
         uses: sebst/actions-warp@main
+        timeout-minutes: 3
         continue-on-error: true
         with:
           tos: 'YES'
@@ -97,7 +127,12 @@ jobs:
       # file inside the script instead of a step `env:` block (which GitHub
       # prints in the log), and the worker's own output is written to a file
       # that only goes to the private repo.
+      # Exit codes: 0 = done, 1 = failed and the user was already told why.
+      # Anything else (crash, or killed by the time limit) is reported by the
+      # "Retry or report" step below.
       - name: Execute Download Worker
+        id: worker
+        timeout-minutes: 45
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || secrets.BOT_TOKEN }}
           TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID || secrets.API_ID }}
@@ -113,6 +148,7 @@ jobs:
           MAINTENANCE_MODE: ${{ vars.MAINTENANCE_MODE }}
           ADMIN_CHAT_IDS: ${{ secrets.ADMIN_CHAT_IDS }}
         run: |
+          echo "started=1" >> "$GITHUB_OUTPUT"
           ev() { jq -r "$1 // empty" "$GITHUB_EVENT_PATH"; }
           CP_CHAT_ID="$(ev '.client_payload.chat_id // .inputs.chat_id')"
           CP_TEXT="$(ev '.client_payload.text // .client_payload.url // .inputs.text // .inputs.url')"
@@ -136,6 +172,7 @@ jobs:
             "${CP_STATUS_MESSAGE_ID:-0}" \
             > "logs/worker/run-${RUN_NUMBER}.log" 2>&1
           status=$?
+          echo "exit=$status" >> "$GITHUB_OUTPUT"
           if [ "$status" -eq 0 ]; then
             echo "Job finished. Details are in the private repository."
           else
@@ -143,8 +180,60 @@ jobs:
           fi
           exit $status
 
+      # If setup broke before the worker ran, start the same job again once
+      # (the user sees "retrying"); otherwise, if the worker crashed or ran
+      # out of time, replace "Queued..." with an error so it never hangs.
+      - name: Retry or report
+        if: always() && steps.worker.outputs.exit != '0' && steps.worker.outputs.exit != '1'
+        timeout-minutes: 3
+        env:
+          TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || secrets.BOT_TOKEN }}
+          STARTED: ${{ steps.worker.outputs.started }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ev() { jq -r "$1 // empty" "$GITHUB_EVENT_PATH"; }
+          CHAT="$(ev '.client_payload.chat_id // .inputs.chat_id')"
+          SM="$(ev '.client_payload.status_message_id // .inputs.status_message_id')"
+          MID="$(ev '.client_payload.message_id // .inputs.message_id')"
+          THREAD="$(ev '.client_payload.message_thread_id')"
+          ATTEMPT="$(ev '.client_payload.attempt')"; ATTEMPT="${ATTEMPT:-1}"
+          echo "$CHAT" | grep -qE '^-?[0-9]+$' || { echo "No chat to notify."; exit 0; }
+          tg() { curl -s -o /dev/null --max-time 20 -X POST "https://api.telegram.org/bot${TOKEN}/$1" \
+                   -H 'Content-Type: application/json' -d "$2" || true; }
+          say() {
+            if [ "${SM:-0}" != "0" ]; then
+              tg editMessageText "$(jq -nc --argjson c "$CHAT" --argjson m "$SM" --arg t "$1" \
+                '{chat_id:$c,message_id:$m,text:$t}')"
+            else
+              tg sendMessage "$(jq -nc --argjson c "$CHAT" --argjson r "${MID:-0}" --argjson th "${THREAD:-0}" --arg t "$1" \
+                '{chat_id:$c,text:$t,allow_sending_without_reply:true}
+                 + (if $r>0 then {reply_to_message_id:$r} else {} end)
+                 + (if $th>0 then {message_thread_id:$th} else {} end)')"
+            fi
+          }
+          if [ -z "$STARTED" ] && [ "$ATTEMPT" -lt 2 ]; then
+            payload="$(jq -c '(.client_payload // {
+                chat_id: (.inputs.chat_id|tonumber), text: (.inputs.text // .inputs.url),
+                message_id: ((.inputs.message_id // "0")|tonumber),
+                status_message_id: ((.inputs.status_message_id // "0")|tonumber)
+              }) + {attempt: 2}' "$GITHUB_EVENT_PATH")"
+            if jq -nc --argjson p "$payload" '{event_type:"telegram-update",client_payload:$p}' \
+                 | gh api "repos/${GITHUB_REPOSITORY}/dispatches" --input - >/dev/null; then
+              say "Server hiccup, retrying... ⏳"
+              echo "Setup failed; the job was dispatched again."
+              exit 0
+            fi
+          fi
+          if [ -z "$STARTED" ]; then
+            say "❌ The download server failed to start. Please send the link again."
+          else
+            say "❌ The download stopped unexpectedly (it took too long or crashed). Please send the link again."
+          fi
+          echo "The user was told the job failed."
+
       - name: Save Job History to Private Repository
         if: always()
+        timeout-minutes: 3
         run: |
           cd app
           # Keep only the newest 200 worker logs

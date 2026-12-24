@@ -109,12 +109,6 @@ jobs:
           done
           curl -sf http://localhost:4416/ping && echo "bgutil health OK" || echo "WARNING: bgutil did not become healthy in time — will proceed without it"
 
-      - name: Install bgutil yt-dlp plugin
-        timeout-minutes: 3
-        continue-on-error: true
-        run: |
-          pip install yt-dlp-get-pot bgutil-ytdlp-pot-provider
-
       - name: Setup Cloudflare WARP egress
         uses: sebst/actions-warp@main
         timeout-minutes: 3
@@ -184,13 +178,17 @@ jobs:
       # (the user sees "retrying"); otherwise, if the worker crashed or ran
       # out of time, replace "Queued..." with an error so it never hangs.
       - name: Retry or report
-        if: always() && steps.worker.outputs.exit != '0' && steps.worker.outputs.exit != '1'
+        if: always() && steps.worker.conclusion != 'success'
         timeout-minutes: 3
         env:
           TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || secrets.BOT_TOKEN }}
           STARTED: ${{ steps.worker.outputs.started }}
           GH_TOKEN: ${{ github.token }}
         run: |
+          if [ -f app/.worker_replied ]; then
+            echo "User already notified by worker."
+            exit 0
+          fi
           ev() { jq -r "$1 // empty" "$GITHUB_EVENT_PATH"; }
           CHAT="$(ev '.client_payload.chat_id // .inputs.chat_id')"
           SM="$(ev '.client_payload.status_message_id // .inputs.status_message_id')"

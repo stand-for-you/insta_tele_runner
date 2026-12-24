@@ -36,6 +36,33 @@ jobs:
       contents: write   # lets the final step re-dispatch a job once (auto-retry)
 
     steps:
+      # Decide which setup steps this request actually needs without printing
+      # any URL, chat id, or user info to the public Actions log.
+      - name: Detect request type
+        id: meta
+        timeout-minutes: 1
+        run: |
+          TEXT="$(jq -r '.client_payload.text // .client_payload.url // .inputs.text // .inputs.url // empty' "$GITHUB_EVENT_PATH")"
+          REQ_WARP="$(jq -r '.client_payload.use_warp // .inputs.use_warp // empty' "$GITHUB_EVENT_PATH")"
+          if echo "$TEXT" | grep -qiE 'youtu\.be|youtube\.com|youtube-nocookie\.com'; then
+            PLATFORM="youtube"
+            USE_WARP="true"
+          elif echo "$TEXT" | grep -qiE 'pinterest\.|pin\.it/'; then
+            PLATFORM="pinterest"
+            USE_WARP="false"
+          elif echo "$TEXT" | grep -qiE 'instagram\.com'; then
+            PLATFORM="instagram"
+            USE_WARP="false"
+          else
+            PLATFORM="other"
+            USE_WARP="false"
+          fi
+          if [ "$REQ_WARP" = "true" ]; then
+            USE_WARP="true"
+          fi
+          echo "platform=$PLATFORM" >> "$GITHUB_OUTPUT"
+          echo "use_warp=$USE_WARP" >> "$GITHUB_OUTPUT"
+
       # Securely fetches the private core code in-memory using the SSH deploy key
       - name: Checkout Private Codebase
         timeout-minutes: 5
@@ -54,12 +81,14 @@ jobs:
           cache-dependency-path: "app/requirements.txt"
 
       - name: Set up Node.js
+        if: steps.meta.outputs.platform == 'youtube'
         timeout-minutes: 5
         uses: actions/setup-node@v4
         with:
           node-version: "20"
 
       - name: Set up Deno
+        if: steps.meta.outputs.platform == 'youtube'
         timeout-minutes: 5
         continue-on-error: true
         uses: denoland/setup-deno@v2
@@ -69,6 +98,7 @@ jobs:
       # apt mirrors sometimes hang for an hour, so apt gets a short limit and
       # a static ffmpeg build from GitHub releases is the fallback.
       - name: Install System Utilities
+        if: steps.meta.outputs.platform != 'other'
         timeout-minutes: 8
         run: |
           if command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null; then
@@ -90,10 +120,10 @@ jobs:
         timeout-minutes: 8
         run: |
           cd app
-          pip install --upgrade pip
           pip install -r requirements.txt
 
       - name: Start bgutil PO-token provider
+        if: steps.meta.outputs.platform == 'youtube'
         timeout-minutes: 4
         continue-on-error: true
         run: |
@@ -110,6 +140,7 @@ jobs:
           curl -sf http://localhost:4416/ping && echo "bgutil health OK" || echo "WARNING: bgutil did not become healthy in time — will proceed without it"
 
       - name: Setup Cloudflare WARP egress
+        if: steps.meta.outputs.use_warp == 'true'
         uses: sebst/actions-warp@main
         timeout-minutes: 3
         continue-on-error: true

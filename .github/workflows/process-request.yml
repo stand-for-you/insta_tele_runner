@@ -597,6 +597,7 @@ jobs:
           tos: 'YES'
 
       - name: Download & Upload Playlist Video
+        id: item
         timeout-minutes: 45
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || secrets.BOT_TOKEN }}
@@ -605,6 +606,7 @@ jobs:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN || secrets.TELEGRAM_BOT_TOKEN }}
           API_ID: ${{ secrets.API_ID || secrets.TELEGRAM_API_ID }}
           API_HASH: ${{ secrets.API_HASH || secrets.TELEGRAM_API_HASH }}
+          ENC_KEY: ${{ secrets.TELEGRAM_API_HASH || secrets.API_HASH }}
           RUN_NUMBER: ${{ github.run_number }}
           ITEM_INDEX: ${{ matrix.index }}
           MAINTENANCE_MODE: ${{ vars.MAINTENANCE_MODE }}
@@ -621,6 +623,9 @@ jobs:
             echo "ERROR: chat_id in the request is missing or not an integer." >&2
             exit 1
           fi
+          mkdir -p /tmp/pl_queue
+          QUEUE_FILE="/tmp/pl_queue/payload.enc"
+          STATUS_FILE="/tmp/pl_queue/status.json"
           cd app
           mkdir -p logs/worker
           set +e
@@ -629,14 +634,36 @@ jobs:
             "$CP_TEXT" \
             "${CP_MESSAGE_ID:-0}" \
             "$ITEM_INDEX" \
+            "$QUEUE_FILE" \
+            "$STATUS_FILE" \
             > "logs/worker/run-${RUN_NUMBER}-item-${ITEM_INDEX}.log" 2>&1
           status=$?
+          set -e
+          QUEUED="false"
+          if [ -f "$STATUS_FILE" ]; then
+            QUEUED="$(jq -r '.queued // false' "$STATUS_FILE")"
+          fi
+          echo "queued=$QUEUED" >> "$GITHUB_OUTPUT"
           if [ "$status" -eq 0 ]; then
-            echo "Playlist item #$ITEM_INDEX delivered. Details are in the private repository."
+            if [ "$QUEUED" = "true" ]; then
+              echo "Playlist item #$ITEM_INDEX downloaded and queued for single-session MTProto upload."
+            else
+              echo "Playlist item #$ITEM_INDEX delivered via Bot API. Details are in the private repository."
+            fi
           else
             echo "Playlist item #$ITEM_INDEX failed (exit $status). Details are in the private repository." >&2
           fi
           exit $status
+
+      - name: Queue Encrypted Large Video
+        if: steps.item.outputs.queued == 'true'
+        timeout-minutes: 10
+        uses: actions/upload-artifact@v4
+        with:
+          name: pl-large-${{ github.run_number }}-${{ matrix.index }}
+          path: /tmp/pl_queue/payload.enc
+          retention-days: 1
+          if-no-files-found: error
 
       - name: Save Job History to Private Repository
         if: always()
@@ -665,22 +692,116 @@ jobs:
             done
           fi
 
-  # Updates the single Telegram status message with final delivered/failed counts
-  # and cleans up the temporary private playlist manifest.
+  # Uploads all queued (>49 MiB) encrypted playlist videos over ONE single
+  # MTProto session so Telegram never triggers ImportBotAuthorizationRequest
+  # FloodWait across parallel workers. Updates final Telegram summary & cleans
+  # up the temporary private playlist manifest.
   playlist-summary:
     needs: [prepare, playlist-worker]
     if: always() && needs.prepare.outputs.is_playlist == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 60
     permissions:
       contents: write
-      actions: read
+      actions: write
     steps:
+      - name: Checkout Private Codebase
+        continue-on-error: true
+        timeout-minutes: 5
+        uses: actions/checkout@v4
+        with:
+          repository: "stand-for-you/insta_tele"
+          ssh-key: ${{ secrets.PRIVATE_REPO_KEY }}
+          path: "app"
+
+      - name: Set up Python
+        id: py
+        timeout-minutes: 5
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Cache Python virtualenv
+        timeout-minutes: 3
+        uses: actions/cache@v4
+        with:
+          path: app/.venv
+          key: venv-${{ runner.os }}-py${{ steps.py.outputs.python-version }}-${{ hashFiles('app/requirements.txt') }}-${{ needs.prepare.outputs.month }}
+
+      - name: Install Python Dependencies
+        timeout-minutes: 8
+        run: |
+          VENV="$PWD/app/.venv"
+          if [ -x "$VENV/bin/python3" ] && "$VENV/bin/python3" -c "import yt_dlp, telethon, telegram, instagrapi, requests, curl_cffi, mutagen" >/dev/null 2>&1; then
+            echo "Using cached Python virtualenv"
+          else
+            echo "Building Python virtualenv..."
+            rm -rf "$VENV"
+            python3 -m venv "$VENV"
+            "$VENV/bin/pip" install --no-cache-dir -r app/requirements.txt
+          fi
+          echo "$VENV/bin" >> "$GITHUB_PATH"
+
+      - name: Cache FFmpeg
+        timeout-minutes: 3
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ffmpeg-static
+          key: ffmpeg-static-${{ runner.os }}-x64-v1
+
+      - name: Install System Utilities (for thumbnails)
+        timeout-minutes: 5
+        run: |
+          CACHE_DIR="$HOME/.cache/ffmpeg-static"
+          if [ -x "$CACHE_DIR/ffmpeg" ]; then
+            echo "$CACHE_DIR" >> "$GITHUB_PATH"
+          fi
+
+      - name: Upload Queued Large Videos (Single MTProto Session)
+        id: uploader
+        continue-on-error: true
+        timeout-minutes: 45
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || secrets.BOT_TOKEN }}
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID || secrets.API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH || secrets.API_HASH }}
+          ENC_KEY: ${{ secrets.TELEGRAM_API_HASH || secrets.API_HASH }}
+          GH_TOKEN: ${{ github.token }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          ev() { jq -r "$1 // empty" "$GITHUB_EVENT_PATH"; }
+          CHAT="$(ev '.client_payload.chat_id // .inputs.chat_id')"
+          MID="$(ev '.client_payload.message_id // .inputs.message_id')"
+          SM="$(ev '.client_payload.status_message_id // .inputs.status_message_id')"
+          OUT_JSON="/tmp/pl_upload_result.json"
+          cd app
+          mkdir -p logs/worker
+          set +e
+          python3 process_job.py --upload-playlist-artifacts \
+            "$CHAT" \
+            "${MID:-0}" \
+            "${SM:-0}" \
+            "$OUT_JSON" \
+            > "logs/worker/run-${RUN_NUMBER}-uploader.log" 2>&1
+          status=$?
+          set -e
+          LF=0
+          LT=0
+          if [ -f "$OUT_JSON" ]; then
+            LT="$(jq -r '.large_total // 0' "$OUT_JSON")"
+            LF="$(jq -r '.large_failed // 0' "$OUT_JSON")"
+          fi
+          echo "large_total=$LT" >> "$GITHUB_OUTPUT"
+          echo "large_failed=$LF" >> "$GITHUB_OUTPUT"
+          echo "Single-session MTProto uploader done (total=$LT failed=$LF exit=$status)."
+          exit $status
+
       - name: Report Playlist Summary
         env:
           TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || secrets.BOT_TOKEN }}
           GH_TOKEN: ${{ github.token }}
           TOTAL: ${{ needs.prepare.outputs.playlist_count }}
+          LARGE_FAILED: ${{ steps.uploader.outputs.large_failed || '0' }}
         run: |
           ev() { jq -r "$1 // empty" "$GITHUB_EVENT_PATH"; }
           CHAT="$(ev '.client_payload.chat_id // .inputs.chat_id')"
@@ -695,46 +816,47 @@ jobs:
           if [ "${TOTAL:-0}" -gt "$SEEN" ]; then
             SEEN="$TOTAL"
           fi
-          if [ "$FAIL" -eq 0 ]; then
-            MSG="✅ Playlist complete: ${OK}/${SEEN} delivered!"
+          LF="${LARGE_FAILED:-0}"
+          DELIVERED=$(( OK - LF ))
+          if [ "$DELIVERED" -lt 0 ]; then DELIVERED=0; fi
+          TOTAL_FAIL=$(( FAIL + LF ))
+          if [ "$TOTAL_FAIL" -eq 0 ]; then
+            MSG="✅ Playlist complete: ${DELIVERED}/${SEEN} delivered!"
           else
-            MSG="✅ Playlist complete: ${OK}/${SEEN} delivered (${FAIL} failed)."
+            MSG="✅ Playlist complete: ${DELIVERED}/${SEEN} delivered (${TOTAL_FAIL} failed)."
           fi
-          echo "Summary: ok=$OK fail=$FAIL total=$SEEN"
+          echo "Summary: delivered=$DELIVERED fail=$TOTAL_FAIL total=$SEEN (worker_ok=$OK worker_fail=$FAIL large_failed=$LF)"
           if echo "$CHAT" | grep -qE '^-?[0-9]+$' && [ "${SM:-0}" != "0" ]; then
             curl -s -o /dev/null --max-time 20 -X POST "https://api.telegram.org/bot${TOKEN}/editMessageText" \
               -H 'Content-Type: application/json' \
               -d "$(jq -nc --argjson c "$CHAT" --argjson m "$SM" --arg t "$MSG" '{chat_id:$c,message_id:$m,text:$t}')" || true
           fi
 
-      - name: Checkout Private Codebase (cleanup)
+      - name: Save Uploader Log & Remove Temporary Playlist Manifest
+        if: always()
         continue-on-error: true
         timeout-minutes: 3
-        uses: actions/checkout@v4
-        with:
-          repository: "stand-for-you/insta_tele"
-          ssh-key: ${{ secrets.PRIVATE_REPO_KEY }}
-          path: "app"
-
-      - name: Remove Temporary Playlist Manifest
-        continue-on-error: true
-        timeout-minutes: 2
         env:
           RUN_NUMBER: ${{ github.run_number }}
         run: |
           cd app
           TARGET="logs/playlists/run-${RUN_NUMBER}.json"
           if [ -f "$TARGET" ]; then
+            git rm -q -f "$TARGET"
+          fi
+          git checkout -q -- logs/topics 2>/dev/null || true
+          git clean -fdq logs/topics 2>/dev/null || true
+          if [ -n "$(git status --porcelain logs/ README.md)" ]; then
             git config user.name "github-actions[bot]"
             git config user.email "github-actions[bot]@users.noreply.github.com"
-            git rm -q -f "$TARGET"
-            git commit -q -m "chore(playlist): remove completed manifest [skip ci]"
+            git add -A logs/ README.md
+            git commit -q -m "chore(playlist): save uploader log and remove manifest [skip ci]"
             for attempt in 1 2 3 4 5 6; do
               if git push -q origin HEAD:main 2>/dev/null; then
                 break
               fi
               sleep $((attempt * 2))
               git fetch -q origin main
-              git rebase -q origin/main || { git rebase --abort; break; }
+              git rebase -q -X theirs origin/main || { git rebase --abort; break; }
             done
           fi
